@@ -36,6 +36,8 @@ services:
       - ${HOST_CONFIG_PATH}/netbird:/var/lib/netbird
       - ./services/netbird/custom/config.yaml:/etc/netbird/config.yaml
     command: ["--config", "/etc/netbird/config.yaml"]
+    env_file:
+      - ./services/netbird/custom/server.env
     logging:
       driver: "json-file"
       options:

@@ -32,6 +32,8 @@ done
 cleanup_on_exit() {
   rm -f rules.props *-vpn.props *-envfile.props config.json config.user.json config.services.tmp
   rm -f .seedbox/generated/*.tmp
+  # Contains the values of all environment files (passwords, secrets): never left behind, even after an error
+  rm -f .env.concat .env.concat.tmp
 }
 trap cleanup_on_exit EXIT
 
@@ -424,10 +426,14 @@ EOF
     hostTraefik=$(echo ${host} | sed --regexp-extended 's/^(.*)(\$\{(.*)\})/\1\{\{ env "\3" \}\}/')
 
     ruleId="${name}-${i}"
+    if [[ ${mtls} != "null" && ${mtls} != "true" && ${mtls} != "false" && ${mtls} != "optional" ]]; then
+      echo "[$0] ERROR. Rule \"${host}\" of service \"${name}\": \"mtls\" must be true, false or optional (found: ${mtls})."
+      exit 1
+    fi
     echo 'http.routers.'"${ruleId}"'.rule: Host(`'${hostTraefik}'`)' >> rules.props
     if [[ ${httpOnly} == "true" ]]; then
       # httpOnly flag: the rule only uses the "insecure" (port 80) entrypoint, without certificate
-      if [[ ${mtls} == "true" ]]; then
+      if [[ ${mtls} == "true" || ${mtls} == "optional" ]]; then
         echo "[$0] ERROR. Rule \"${host}\" of service \"${name}\" has both \"httpOnly\" and \"mtls\": a client certificate cannot be required without https."
         exit 1
       fi
@@ -439,10 +445,24 @@ EOF
       # Require a client certificate (mTLS): see "mtls" TLS option generated below
       if [[ ${mtls} == "true" ]]; then
         echo "http.routers.${ruleId}.tls.options: mtls@file" >> rules.props
+      elif [[ ${mtls} == "optional" ]]; then
+        # Client certificate required, except from your private networks (see "mtls-optional" below)
+        if [[ ${internalOnly} == "true" ]]; then
+          echo "[$0] ERROR. Rule \"${host}\" of service \"${name}\" has both \"internalOnly\" and \"mtls: optional\": \"mtls: optional\" already lets your private networks in without certificate, set \"internalOnly: false\"."
+          exit 1
+        fi
+        echo "http.routers.${ruleId}.tls.options: mtls-optional@file" >> rules.props
+        MTLS_OPTIONAL_RULES=1
       fi
     fi
 
     middlewareCount=0
+    if [[ ${mtls} == "optional" ]]; then
+      # From outside: the "mtls-optional" middleware refuses requests without client certificate (first, so that no
+      # login is asked before)
+      echo "http.routers.${ruleId}.middlewares.${middlewareCount}: mtls-optional@file" >> rules.props
+      ((middlewareCount=middlewareCount+1))
+    fi
     if [[ ${httpAuth} == "true" ]]; then
       echo "http.routers.${ruleId}.middlewares.${middlewareCount}: common-auth@file" >> rules.props
       ((middlewareCount=middlewareCount+1))
@@ -454,10 +474,28 @@ EOF
     fi
 
     traefikService=$(echo $rule | jq -r .service)
-    if [[ ${traefikService} != "null" ]]; then
-      echo "http.routers.${ruleId}.service: ${traefikService}" >> rules.props
-    else
-      echo "http.routers.${ruleId}.service: ${ruleId}" >> rules.props
+    [[ ${traefikService} == "null" ]] && traefikService=${ruleId}
+    echo "http.routers.${ruleId}.service: ${traefikService}" >> rules.props
+
+    if [[ ${mtls} == "optional" ]]; then
+      # From your private networks (the ranges of your "internal-only" middleware): a second router, without the
+      # middleware. Its rule is longer, so Traefik gives it a higher priority. Same TLS option: it is chosen for a host.
+      if [[ -z ${INTERNAL_RANGES_RULE} ]]; then
+        INTERNAL_RANGES_RULE=$(yq -o=json '.http.middlewares."internal-only".ipAllowList.sourceRange // []' services/traefik/custom/middlewares.yaml \
+          | jq -r 'map("ClientIP(`" + . + "`)") | join(" || ")')
+        if [[ -z ${INTERNAL_RANGES_RULE} ]]; then
+          echo "[$0] ERROR. Rule \"${host}\" of service \"${name}\" uses \"mtls: optional\", but no range is defined in the \"internal-only\" middleware (services/traefik/custom/middlewares.yaml)."
+          exit 1
+        fi
+      fi
+      echo 'http.routers.'"${ruleId}"'-internal.rule: Host(`'${hostTraefik}'`) && ('"${INTERNAL_RANGES_RULE}"')' >> rules.props
+      echo "http.routers.${ruleId}-internal.entryPoints.0: secure" >> rules.props
+      echo "http.routers.${ruleId}-internal.tls.certResolver: le" >> rules.props
+      echo "http.routers.${ruleId}-internal.tls.options: mtls-optional@file" >> rules.props
+      if [[ ${httpAuth} == "true" ]]; then
+        echo "http.routers.${ruleId}-internal.middlewares.0: common-auth@file" >> rules.props
+      fi
+      echo "http.routers.${ruleId}-internal.service: ${traefikService}" >> rules.props
     fi
 
     # If the specified service does not contain a "@" => we create it
@@ -473,6 +511,18 @@ done
 # any rule: when some rules have the httpOnly flag, its priority is lowered so these rules are not redirected
 if [[ ${HTTP_ONLY_RULES} == "1" && $(yq '.entryPoints.insecure.http.redirections.entryPoint | (. != null and .priority == null)' ${TRAEFIK_BUILD_DIR}/traefik.yaml) == "true" ]]; then
   yq -i '.entryPoints.insecure.http.redirections.entryPoint.priority = 1' ${TRAEFIK_BUILD_DIR}/traefik.yaml
+fi
+
+# "mtls: optional" rules: the "mtls-optional" middleware asks Traefik itself, on an entrypoint only reachable from
+# inside its container, whether the request came with a client certificate (see the mtls-optional.yaml file below)
+if [[ ${MTLS_OPTIONAL_RULES} == "1" ]]; then
+  # Routers without entrypoint must not answer on this one: if none of your entrypoints is marked as default, they
+  # all become defaults, which keeps their behavior once the new entrypoint is added
+  yq -i '(select(([.entryPoints[] | select(.asDefault == true)] | length) == 0) | .entryPoints[].asDefault) = true' ${TRAEFIK_BUILD_DIR}/traefik.yaml
+  # Its X-Forwarded-* headers are trusted: Traefik removes them otherwise, including the client certificate
+  yq -i '.entryPoints."mtls-check" = {"address": "127.0.0.1:9099", "asDefault": false, "forwardedHeaders": {"trustedIPs": ["127.0.0.1/32"]}}' ${TRAEFIK_BUILD_DIR}/traefik.yaml
+  # The answer "certificate present" is given by the ping service. Your own ping config is kept if you have one
+  yq -i '.ping = (.ping // {"entryPoint": "mtls-check", "manualRouting": true})' ${TRAEFIK_BUILD_DIR}/traefik.yaml
 fi
 
 # Convert properties files into Traefik-ready YAML
@@ -509,12 +559,52 @@ if [[ -n $(ls ${TRAEFIK_BUILD_DIR}/mtls) ]]; then
   {
     # Traefik only reloads this file when its content changes: the checksum makes it change with the certificates
     echo "# Generated. Certificate Authorities checksum: $(cat ${TRAEFIK_BUILD_DIR}/mtls/* | sha256sum | cut -d' ' -f1)"
-    yq '{"tls": {"options": {"mtls": ((.tls.options.default // {}) * {"clientAuth": {"caFiles": '"${caFiles}"', "clientAuthType": "RequireAndVerifyClientCert"}})}}}' services/traefik/custom/tls.yaml
+    # "mtls": certificate required. "mtls-optional": a certificate, if given, must be valid; whether one is required is
+    # decided by the "mtls-optional" middleware
+    yq '{"tls": {"options": {
+      "mtls": ((.tls.options.default // {}) * {"clientAuth": {"caFiles": '"${caFiles}"', "clientAuthType": "RequireAndVerifyClientCert"}}),
+      "mtls-optional": ((.tls.options.default // {}) * {"clientAuth": {"caFiles": '"${caFiles}"', "clientAuthType": "VerifyClientCertIfGiven"}})
+    }}}' services/traefik/custom/tls.yaml
   } > ${TRAEFIK_BUILD_DIR}/dynamic/mtls.yaml
-elif grep -rlq "mtls@file" ${TRAEFIK_BUILD_DIR}/dynamic; then
+  if [[ ${MTLS_OPTIONAL_RULES} == "1" ]]; then
+    cat > ${TRAEFIK_BUILD_DIR}/dynamic/mtls-optional.yaml <<'EOF'
+# Generated. "mtls: optional" rules: client certificate required, except from your private networks (their second
+# router, "-internal", has no such middleware). The certificate itself is checked by the "mtls-optional" TLS option.
+http:
+  middlewares:
+    mtls-optional:
+      chain:
+        middlewares:
+          - mtls-optional-strip
+          - mtls-optional-pass
+          - mtls-optional-check
+    # Never trust a certificate header sent by the client
+    mtls-optional-strip:
+      headers:
+        customRequestHeaders:
+          X-Forwarded-Tls-Client-Cert: ""
+    # Add the header when the client gave a certificate (already verified during the TLS handshake)
+    mtls-optional-pass:
+      passTLSClientCert:
+        pem: true
+    # Ask the router below: 200 with the header, 404 (refused) without
+    mtls-optional-check:
+      forwardAuth:
+        address: "http://127.0.0.1:9099/"
+        authRequestHeaders:
+          - X-Forwarded-Tls-Client-Cert
+  routers:
+    mtls-optional-check:
+      entryPoints:
+        - mtls-check
+      rule: 'HeaderRegexp(`X-Forwarded-Tls-Client-Cert`, `^.+$`)'
+      service: ping@internal
+EOF
+  fi
+elif grep -rqE "mtls(-optional)?@file" ${TRAEFIK_BUILD_DIR}/dynamic; then
   # Never apply a rule which was supposed to be protected by a client certificate without this protection
   echo "[$0] ERROR. Some Traefik rules require a client certificate (mtls) but no Certificate Authority was found:"
-  grep -rl "mtls@file" ${TRAEFIK_BUILD_DIR}/dynamic | sed "s#${TRAEFIK_BUILD_DIR}/dynamic/#[$0]   - #"
+  grep -rlE "mtls(-optional)?@file" ${TRAEFIK_BUILD_DIR}/dynamic | sed "s#${TRAEFIK_BUILD_DIR}/dynamic/#[$0]   - #"
   echo "[$0] Place the certificate of your Certificate Authority in services/traefik/custom/mtls/ (see doc/apps/vaultls.md)."
   exit 1
 fi

@@ -507,8 +507,8 @@
           "type": "boolean"
         },
         "mtls": {
-          "description": "Only reachable with a client certificate, see doc/apps/vaultls.md (default: false).",
-          "type": "boolean"
+          "description": "true: only reachable with a client certificate. optional: client certificate required, except from your private networks (ranges of the internal-only middleware). See doc/apps/vaultls.md (default: false).",
+          "enum": [true, false, "optional"]
         },
         "httpOnly": {
           "description": "Plain http only, without certificate nor redirection to https (default: false).",

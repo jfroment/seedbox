@@ -1,3 +1,15 @@
+# v3.1.0 (work in progress)
+
+## New features ✨
+
+* [**Traefik**] New ``mtls: optional`` value on rules: a client certificate is required from outside, but not from your private networks (the ranges of your ``internal-only`` middleware: LAN, VPN such as Netbird). One host for both cases, for example Vaultwarden reachable from anywhere with a certificate, and without one at home. Requires ``internalOnly: false``. The script adds a local entrypoint (``mtls-check``) to the generated ``traefik.yaml``. See [Certificate required from outside only](doc/apps/vaultls.md#certificate-required-from-outside-only).
+
+## Bugfixes and improvements ⚙️
+
+* [**script**] ``.env.concat``, a temporary file of ``run-seedbox.sh`` holding the values of all your environment files (passwords, secrets), was left behind when the script stopped on an error or was interrupted, and was not ignored by git. It is now always removed, and ignored by git.
+* [**Netbird**] Environment variables can now be given to the Netbird server (``netbird-server`` container), for example ``NB_MCP_ENABLED=true`` to enable its MCP server. They go in the new ``services/netbird/custom/server.env``, created from ``server.sample.env``. The generic ``service.env`` does not apply to Netbird, as none of its containers is named ``netbird``. See [Netbird files](doc/apps/netbird.md#files) and [Services variables](doc/configuration.md#services-variables).
+* [**Traefik**] The ``secure`` entrypoint now sets ``readTimeout: "0"`` (and ``idleTimeout: "0"``) in ``traefik.sample.yaml``. Traefik v3 closes requests after 60 seconds by default, which cut the long-lived gRPC streams of Netbird (signal and management) every minute: peers could not negotiate direct connections and services behind ``netbird-proxy`` (Plex for example) became unreachable from time to time. ``tools/sync-templates.sh`` merges the change in your ``services/traefik/custom/traefik.yaml``; if it cannot, add these values under ``entryPoints.secure.transport.respondingTimeouts`` yourself.
+
 # v3.0.0 (The Lighthouse 🗼)
 
 > A new organization, made to be customized without ever conflicting with updates. **Breaking changes**, but the migration is automatic: read the [V3 Migration Guide](doc/UPGRADE_V3.md).

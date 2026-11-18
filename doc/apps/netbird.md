@@ -312,6 +312,7 @@ So renewals need no action: Traefik renews, the dumper extracts, the proxy reloa
 | ``services/netbird/compose.yaml`` | The six containers | No. Use a [compose.override.yaml](../configuration.md#customize-a-bundled-service) |
 | ``services/netbird/rules.yaml`` | Traefik rules: dashboard, server and passthrough to the proxy | No |
 | ``services/netbird/custom/config.yaml`` | Configuration of the Netbird server | Yes, created from ``config.sample.yaml`` |
+| ``services/netbird/custom/server.env`` | Environment variables of the Netbird server (``NB_MCP_ENABLED``...) | Yes, created from ``server.sample.env`` |
 | ``services/netbird/custom/proxy.env`` | Token, trusted proxies and CrowdSec key of the proxy | Yes, created from ``proxy.sample.env`` |
 | ``services/netbird/custom/docker-agent.env`` | Setup key of the optional Docker agent | Yes, created from ``docker-agent.sample.env`` |
 

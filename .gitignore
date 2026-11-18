@@ -16,9 +16,14 @@ services/custom/
 services/traefik/generated-config/
 
 .env.custom
+# Temporary file of run-seedbox.sh, with the values of all environment files
+.env.concat*
 *.env
 !*.sample.env
 
 docker-compose.yaml
 
 SECRET*
+
+# Personal notes
+TODO.md

@@ -6,6 +6,7 @@
 * [How it works in the seedbox](#how-it-works-in-the-seedbox)
 * [Installation](#installation)
 * [Protect a service with mTLS](#protect-a-service-with-mtls)
+  * [Certificate required from outside only](#certificate-required-from-outside-only)
   * [Example: Home Assistant, on your LAN and from outside](#example-home-assistant-on-your-lan-and-from-outside)
 * [Revoke a certificate](#revoke-a-certificate)
 * [Use another Certificate Authority](#use-another-certificate-authority)
@@ -30,7 +31,7 @@ It suits a service which must be reachable from the Internet without any action 
 
 The client must talk to Traefik directly: mTLS does not work through a proxy which terminates TLS before Traefik, such as the proxy of Cloudflare (see [Troubleshooting](#troubleshooting)).
 
-mTLS is decided **for a host**. A host cannot require a certificate from outside and none from your LAN: use two hosts for that, as in the [example below](#example-home-assistant-on-your-lan-and-from-outside).
+With ``mtls: true``, every client of the host needs a certificate, even on your LAN. To require it only from outside, use ``mtls: optional`` (see [Certificate required from outside only](#certificate-required-from-outside-only)), or two hosts as in the [example below](#example-home-assistant-on-your-lan-and-from-outside).
 
 ## Installation
 
@@ -86,6 +87,32 @@ http:
 ```
 
 > Check first that the application you use supports client certificates: browsers do, but not all mobile applications.
+
+### Certificate required from outside only
+
+With ``mtls: optional``, one host serves both cases:
+
+* from your private networks (the ranges of your ``internal-only`` middleware, in ``services/traefik/custom/middlewares.yaml``: your LAN, your VPN such as Netbird), no certificate is needed;
+* from anywhere else, a valid client certificate is required. Without it, the request is refused (``404``).
+
+```yaml
+services:
+  vaultwarden:
+    rules:
+      - mtls: optional
+        internalOnly: false
+```
+
+``internalOnly`` must be ``false``: it would refuse the devices which come from outside with their certificate. The script stops with an error otherwise.
+
+How it works:
+
+* The ``mtls-optional`` TLS option asks for a certificate without requiring it. A certificate which is not signed by one of your Certificate Authorities is always refused during the TLS handshake, even from your LAN.
+* Each rule gets a second router, ``<service>-<n>-internal``, restricted to your private networks with ``ClientIP``. It has no other check.
+* The main router uses the ``mtls-optional`` middleware: it asks Traefik itself, on an entrypoint only reachable from inside its container (``mtls-check``, ``127.0.0.1:9099``), whether a certificate was given.
+* The script adds this entrypoint to the generated ``traefik.yaml``, and enables ``ping`` (used for the answer) if you did not configure it. If none of your entrypoints is marked ``asDefault``, it marks them all: routers without entrypoint keep their behavior and never answer on ``mtls-check``.
+
+Unlike ``mtls: true``, a client without certificate can open the connection: the request is refused by Traefik before it reaches the service, but the TLS handshake is done.
 
 ### Example: Home Assistant, on your LAN and from outside
 

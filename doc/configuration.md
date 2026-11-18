@@ -97,7 +97,7 @@ All parameters of a rule:
 | ``httpAuth`` | ``false`` | Enable http authentication (user and password of your ``.env`` file). |
 | ``internalOnly`` | ``false`` | Only accessible from your LAN (private IP addresses). You should have a DNS server which answers to your ``TRAEFIK_DOMAIN`` in your LAN for it to work. |
 | ``httpOnly`` | ``false`` | The rule only answers in plain http (port 80), without certificate and without redirection to https. See [Disable HTTPS completely](#disable-https-completely). Cannot be used with ``mtls``. |
-| ``mtls`` | ``false`` | Only accessible by devices which own a client certificate you created. See [VaulTLS and client certificates](apps/vaultls.md). |
+| ``mtls`` | ``false`` | ``true``: only accessible by devices which own a client certificate you created. ``optional``: the certificate is required, except from your private networks (the ranges of your ``internal-only`` middleware), so your LAN and your VPN do not need one. See [VaulTLS and client certificates](apps/vaultls.md). |
 | ``service`` | | Traefik service to use instead of creating one for the container (example: ``api@internal`` for the Traefik dashboard). |
 
 > Administration tools (Traefik dashboard, Dockhand, VaulTLS) have ``internalOnly: true`` in their default rule, as they give control over your server: they are not published on the Internet unless you write ``internalOnly: false`` yourself. Some services have no default rule at all because they use the network of the host (Plex, Netdata): see [Plex documentation](apps/plex.md).
@@ -250,6 +250,8 @@ Some services come with a ``service.sample.env`` file (see [Paperless](../servic
 * When you enable the service, your ``custom/service.env`` is created from this sample on the next ``./run-seedbox.sh`` (or ``tools/sync-templates.sh``) execution. Nothing is created for services you do not use.
 * Variables with the value ``changeme`` are **required**: the script stops until you set them.
 * Commented variables are **optional**: uncomment the ones you want.
+
+> ``service.env`` is given to the container named like the service. Services made of several containers (like [Netbird](apps/netbird.md#files)) have one environment file per container instead (``server.env``, ``proxy.env``...), listed in their documentation.
 
 > So, when you enable a new service: run ``tools/sync-templates.sh`` to see which files are created for it, edit them, then run ``./run-seedbox.sh``.
 
