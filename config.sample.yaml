@@ -17,10 +17,19 @@
 #         httpOnly: true            # plain http only, no certificate (see doc/configuration.md#disable-https-completely)
 #         internalPort: 8989        # port of the service in its container
 #         internalScheme: https     # http by default
+#         domain: otherdomain.com   # another of your domains: replaces ${TRAEFIK_DOMAIN} in the host (see "domains")
 #
 # Uncomment to change a parameter for the rules of all services at once (still overridable for each service):
 # defaults:
 #   internalOnly: true
+
+# Uncomment to use other domains than your main one (TRAEFIK_DOMAIN in .env), with "domain" in rules.
+# See doc/configuration.md#several-domains
+# domains:
+#   otherdomain.com:
+#     acmeResolver: ovh             # how its certificates are asked: "http" or a DNS provider (default: as your main domain)
+#     wildcard: true                # one certificate for all its subdomains (DNS challenge only)
+#     netbirdProxy: netbird-proxy-otherdomain  # Netbird proxy of this domain (see doc/apps/netbird.md)
 
 services:
   traefik:

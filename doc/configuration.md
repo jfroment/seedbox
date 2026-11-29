@@ -18,6 +18,7 @@
   * [Particular case: Plex with Hardware Transcoding](#particular-case-plex-with-hardware-transcoding)
 * [Integration with other services (custom Traefik config)](#integration-with-other-services-custom-traefik-config)
 * [Configuration of Traefik itself](#configuration-of-traefik-itself)
+* [Several domains](#several-domains)
 * [Disable HTTPS completely](#disable-https-completely)
 * [VPN](#vpn)
   * [Default mode - Wireguard custom](#default-mode---wireguard-custom)
@@ -99,6 +100,7 @@ All parameters of a rule:
 | ``httpOnly`` | ``false`` | The rule only answers in plain http (port 80), without certificate and without redirection to https. See [Disable HTTPS completely](#disable-https-completely). Cannot be used with ``mtls``. |
 | ``mtls`` | ``false`` | ``true``: only accessible by devices which own a client certificate you created. ``optional``: the certificate is required, except from your private networks (the ranges of your ``internal-only`` middleware), so your LAN and your VPN do not need one. See [VaulTLS and client certificates](apps/vaultls.md). |
 | ``service`` | | Traefik service to use instead of creating one for the container (example: ``api@internal`` for the Traefik dashboard). |
+| ``domain`` | Your main domain | Another of your domains for this rule: it replaces ``${TRAEFIK_DOMAIN}`` in the host, so ``sonarr.${TRAEFIK_DOMAIN}`` becomes ``sonarr.otherdomain.com``. It must be declared in ``domains``. A host written in full is kept as it is. See [Several domains](#several-domains). |
 
 > Administration tools (Traefik dashboard, Dockhand, VaulTLS) have ``internalOnly: true`` in their default rule, as they give control over your server: they are not published on the Internet unless you write ``internalOnly: false`` yourself. Some services have no default rule at all because they use the network of the host (Plex, Netdata): see [Plex documentation](apps/plex.md).
 
@@ -459,6 +461,68 @@ services/traefik/
 ``generated-config/`` is what Traefik really reads. It is rebuilt on each ``./run-seedbox.sh`` execution from your files, the rules generated from ``config.yaml`` and the ``rules.yaml`` files of enabled services. Never edit it: your changes would be lost.
 
 So after editing one of your files, **run ``./run-seedbox.sh``** (``--no-pull`` makes it faster): restarting the Traefik container is not enough, as it would read the previous generated files. The script restarts Traefik itself when ``traefik.yaml`` has changed; changes in ``middlewares.yaml``, ``tls.yaml`` and rules are applied without restart.
+
+## Several domains
+
+Your main domain is ``TRAEFIK_DOMAIN``, in ``.env``: every service uses it by default (``sonarr.${TRAEFIK_DOMAIN}``...), and nothing changes if you only have this one. To serve some services on another domain, declare it in ``domains`` of ``config.yaml``, then choose it for these services with ``domain``:
+
+```yaml
+domains:
+  # Same challenge as your main domain: nothing more to write
+  otherdomain.com:
+
+services:
+  # Served on blog.otherdomain.com instead of blog.yourdomain.com
+  blog:
+    rules:
+      - domain: otherdomain.com
+  # Two hosts: one on each domain
+  seerr:
+    rules:
+      - internalOnly: true
+      - host: requests.${TRAEFIK_DOMAIN}
+        domain: otherdomain.com
+        internalPort: 5055
+```
+
+* ``domain`` only replaces ``${TRAEFIK_DOMAIN}`` in the host: the name of the service in front of it stays the same. A host written in full (``host: www.otherdomain.com``) works too, without ``domain``.
+* To move all your services at once, use ``defaults`` (``defaults: {domain: otherdomain.com}``), then set ``domain: ${TRAEFIK_DOMAIN}`` on the ones which stay on your main domain.
+* The name of a domain can be a variable of ``.env``, to keep it out of ``config.yaml``: ``${OTHER_DOMAIN}`` as key of ``domains`` and as value of ``domain``. More generally, the variables of ``.env`` are supported in hosts.
+* The script stops if a rule uses a domain which is not declared, so a typo does not create a host nobody can reach.
+
+The DNS records of the other domain must point to your server, like the ones of your main domain (a wildcard ``*.otherdomain.com`` record is the simplest).
+
+### Certificates of a domain
+
+Each domain gets its certificates with the challenge of your main domain (http, or the DNS provider of ``TRAEFIK_CUSTOM_ACME_RESOLVER``), unless you choose another one:
+
+```yaml
+domains:
+  # Its DNS is managed by another provider than your main domain
+  otherdomain.com:
+    acmeResolver: ovh
+  # No DNS provider with an API: http challenge
+  thirddomain.net:
+    acmeResolver: http
+  # Your main domain can also be listed, for a wildcard certificate (its challenge stays the one of .env)
+  ${TRAEFIK_DOMAIN}:
+    wildcard: true
+```
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| ``acmeResolver`` | Challenge of your main domain | ``http``, or the code of the DNS provider of the domain ([list](https://go-acme.github.io/lego/dns/#dns-providers)). Its variables go in ``services/traefik/custom/service.env``, like the ones of ``TRAEFIK_CUSTOM_ACME_RESOLVER`` (see [Traefik](traefik.md#several-dns-providers)). |
+| ``wildcard`` | ``false`` | Ask for one certificate for all subdomains (``*.otherdomain.com``) instead of one per host. Needs a DNS challenge. Needed by a [Netbird proxy](apps/netbird.md#another-domain-an-additional-proxy). |
+| ``netbirdProxy`` | | Container of the Netbird proxy of this domain: the hosts of the domain which have no Traefik rule are sent to it. See [Netbird](apps/netbird.md#another-domain-an-additional-proxy). |
+
+The script picks the certificate resolver of each rule from its host: a rule on ``otherdomain.com`` (with ``domain`` or with a host written in full) uses the resolver of ``otherdomain.com``. Resolvers are added to the generated ``traefik.yaml`` (``le-ovh``, ``le-http``...), with the same settings as your ``le`` resolver: your ``traefik.yaml`` is not modified.
+
+### What else to check for a service on another domain
+
+* **Its own URL.** Some services are told their public URL in their docker-compose file, with your main domain: Mealie (``BASE_URL``), ntfy (``NTFY_BASE_URL``), Paperless (``PAPERLESS_URL``), Vaultwarden (``DOMAIN``), VaulTLS (``VAULTLS_URL``). Set the new one in their ``services/<name>/custom/service.env``, or in a [compose.override.yaml](#customize-a-bundled-service).
+* **Frames.** The ``security-headers`` middleware only lets pages of your main domain show your services in a frame (``frame-ancestors https://*.{{ env "TRAEFIK_DOMAIN" }}``). If a dashboard of one domain shows services of the other one, or if a service of the other domain shows itself in a frame, add the other domain to both ``Content-Security-Policy`` lines of your ``services/traefik/custom/middlewares.yaml``: ``frame-ancestors https://*.{{ env "TRAEFIK_DOMAIN" }} https://*.otherdomain.com``.
+* **``internalOnly``.** Your local DNS must also answer for the other domain.
+* **Your own Traefik files** (``services/traefik/custom/rules/``, Docker labels): they choose their certificate resolver themselves (``certResolver: le-ovh``).
 
 ## Disable HTTPS completely
 

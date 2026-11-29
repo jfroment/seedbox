@@ -31,6 +31,7 @@ done
 
 cleanup_on_exit() {
   rm -f rules.props *-vpn.props *-envfile.props config.json config.user.json config.services.tmp
+  rm -f domains.json domains.tmp traefik-hosts.tmp
   rm -f .seedbox/generated/*.tmp
   # Contains the values of all environment files (passwords, secrets): never left behind, even after an error
   rm -f .env.concat .env.concat.tmp
@@ -78,8 +79,8 @@ cp services/traefik/custom/middlewares.yaml services/traefik/custom/tls.yaml ${T
 # Load the variables of .env used by this script. They are read by Docker Compose itself (see read_env_files in
 # tools/tools.sh), so the script and the containers always see the same values.
 ENV_VARS=$(read_env_files .env)
-for var in HTTP_USER HTTP_PASSWORD TRAEFIK_CUSTOM_ACME_RESOLVER HOST_CONFIG_PATH HOST_MEDIA_PATH DOWNLOAD_SUBFOLDER PUID PGID \
-           FLOOD_AUTOCREATE_USER_IN_DELUGE_DAEMON DOCKER_PRUNE_AFTER_UPDATE COMPOSE_PROJECT_NAME; do
+for var in HTTP_USER HTTP_PASSWORD TRAEFIK_DOMAIN TRAEFIK_CUSTOM_ACME_RESOLVER ACME_MAIL HOST_CONFIG_PATH HOST_MEDIA_PATH \
+           DOWNLOAD_SUBFOLDER PUID PGID FLOOD_AUTOCREATE_USER_IN_DELUGE_DAEMON DOCKER_PRUNE_AFTER_UPDATE COMPOSE_PROJECT_NAME; do
   printf -v "${var}" '%s' "$(env_value ${var} "${ENV_VARS}")"
 done
 
@@ -104,6 +105,30 @@ if [[ ! -z ${TRAEFIK_CUSTOM_ACME_RESOLVER} ]]; then
   yq 'del(.certificatesResolvers.le.acme.httpChallenge)' -i ${TRAEFIK_BUILD_DIR}/traefik.yaml
   yq '(.certificatesResolvers.le.acme.dnsChallenge.provider="'${TRAEFIK_CUSTOM_ACME_RESOLVER}'")' -i ${TRAEFIK_BUILD_DIR}/traefik.yaml
 fi
+# ACME_MAIL is also given on the command line of Traefik, but Traefik ignores its command line arguments as soon as it
+# has a configuration file: it is written in the file, unless your traefik.yaml already has an email
+if [[ -n ${ACME_MAIL} ]]; then
+  ACME_MAIL=${ACME_MAIL} yq -i '(select(.certificatesResolvers.le.acme != null) | .certificatesResolvers.le.acme.email) |= (. // strenv(ACME_MAIL))' ${TRAEFIK_BUILD_DIR}/traefik.yaml
+fi
+
+# Replace the ${VAR} references of a value ($1) by the values of .env, except for the variable $2 if given.
+# Prints the result, and fails if a variable is not defined in .env (it is then left as it is).
+expand_env_vars() {
+  local value=$1 rest=$1 var pattern result=0
+  while [[ ${rest} =~ \$\{([A-Za-z_][A-Za-z0-9_]*)\} ]]; do
+    var=${BASH_REMATCH[1]}
+    pattern="\${${var}}"
+    rest=${rest//"${pattern}"/}
+    [[ ${var} == "$2" ]] && continue
+    if echo "${ENV_VARS}" | grep -q "^${var}="; then
+      value=${value//"${pattern}"/"$(env_value ${var} "${ENV_VARS}")"}
+    else
+      result=1
+    fi
+  done
+  echo "${value}"
+  return ${result}
+}
 
 # Default values
 [[ -z $HOST_CONFIG_PATH ]] && export HOST_CONFIG_PATH="/data/config"
@@ -127,9 +152,15 @@ unknown=$(jq -r --slurpfile schema config.schema.json '
   | ($s.properties | keys) as $top
   | ($s."$defs".service.properties | keys) as $service
   | ($s."$defs".rule.properties | keys) as $rule
+  | ($s."$defs".domain.properties | keys) as $domain
   | (. // {}) as $config
   | ($config | keys[] | select(. as $k | $top | index($k) | not) | "\"\(.)\" at the top level"),
     ($config.defaults // {} | keys[] | select(. as $k | $rule | index($k) | not) | "\"\(.)\" in \"defaults\""),
+    ($config.domains // {} | if type != "object" then "\"domains\" must be a map"
+      else to_entries[] | .key as $name | (.value // {})
+        | if type != "object" then "domain \"\($name)\": its parameters must be a map"
+          else keys[] | select(. as $k | $domain | index($k) | not) | "\"\(.)\" in domain \"\($name)\"" end
+      end),
     ($config.services // {} | to_entries[] | .key as $name | (.value // {}) as $v
       | if ($v | type) != "object" then "service \"\($name)\": its parameters must be a map"
         else
@@ -169,7 +200,7 @@ for name in $(jq -r '.services // {} | keys_unsorted[]' config.user.json); do
         traefik: { enabled: ($user.traefik != false and ($rules | length) > 0), rules: $rules }
       }' >> config.services.tmp
 done
-jq -s '{services: .}' config.services.tmp > config.json
+jq -s --argjson domains "$(jq -c '.domains // {}' config.user.json)" '{services: ., domains: $domains}' config.services.tmp > config.json
 rm -f config.user.json config.services.tmp
 
 # Internal function which checks another function's number ($2) and return a boolean instead
@@ -215,6 +246,100 @@ for json in $(jq -c '.services[] | select(.enabled==true)' config.json); do
     fi
   done
 done
+
+# Domains: your main domain (TRAEFIK_DOMAIN of .env) and the additional ones of "domains" in config.yaml.
+# Certificates of a domain are asked by the certificate resolver of its challenge: "le" for the challenge of your
+# main domain (http, or the DNS provider of TRAEFIK_CUSTOM_ACME_RESOLVER), "le-<challenge>" for another one.
+MAIN_CHALLENGE=${TRAEFIK_CUSTOM_ACME_RESOLVER:-http}
+TRAEFIK_DOMAIN=${TRAEFIK_DOMAIN,,}
+MAIN_WILDCARD=false
+: > domains.tmp
+seenDomains=" ${TRAEFIK_DOMAIN} "
+for entry in $(jq -c '.domains | to_entries[]' config.json); do
+  key=$(echo "${entry}" | jq -r .key)
+  if ! domain=$(expand_env_vars "${key}"); then
+    echo "[$0] ERROR. Domain \"${key}\" of config.yaml uses a variable which is not defined in .env."
+    exit 1
+  fi
+  domain=${domain,,}
+  if [[ ! ${domain} =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+$ ]]; then
+    echo "[$0] ERROR. \"${key}\" in \"domains\" of config.yaml is not a domain name (example: otherdomain.com)."
+    exit 1
+  fi
+  challenge=$(echo "${entry}" | jq -r '.value.acmeResolver // empty')
+  challenge=${challenge:-${MAIN_CHALLENGE}}
+  if [[ ! ${challenge} =~ ^[a-z0-9._-]+$ ]]; then
+    echo "[$0] ERROR. Domain \"${domain}\": \"acmeResolver\" must be \"http\" or a DNS provider code (found: ${challenge})."
+    exit 1
+  fi
+  wildcard=$(echo "${entry}" | jq -r '.value.wildcard == true')
+  netbirdProxy=$(echo "${entry}" | jq -r '.value.netbirdProxy // empty')
+  if [[ ${wildcard} == "true" && ${challenge} == "http" ]]; then
+    echo "[$0] ERROR. Domain \"${domain}\": a wildcard certificate needs a DNS challenge (\"acmeResolver\", or TRAEFIK_CUSTOM_ACME_RESOLVER in .env), not the http one."
+    exit 1
+  fi
+  if [[ -n ${netbirdProxy} ]]; then
+    if [[ ! ${netbirdProxy} =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+      echo "[$0] ERROR. Domain \"${domain}\": \"netbirdProxy\" must be the name of a container (found: ${netbirdProxy})."
+      exit 1
+    fi
+    if ! is_service_enabled netbird; then
+      echo "[$0] ERROR. Domain \"${domain}\" has a \"netbirdProxy\", but the \"netbird\" service is not enabled."
+      exit 1
+    fi
+  fi
+  if [[ ${domain} == "${TRAEFIK_DOMAIN}" ]]; then
+    # Your main domain can be listed to get a wildcard certificate. Its challenge stays the one of .env.
+    if [[ ${challenge} != "${MAIN_CHALLENGE}" ]]; then
+      echo "[$0] ERROR. Domain \"${domain}\" is your main domain: its challenge is set by TRAEFIK_CUSTOM_ACME_RESOLVER in .env, remove its \"acmeResolver\"."
+      exit 1
+    fi
+    if [[ -n ${netbirdProxy} ]]; then
+      echo "[$0] ERROR. Domain \"${domain}\" is your main domain: it is already handled by netbird-proxy, remove its \"netbirdProxy\"."
+      exit 1
+    fi
+    MAIN_WILDCARD=${wildcard}
+    continue
+  fi
+  if [[ ${seenDomains} == *" ${domain} "* ]]; then
+    echo "[$0] ERROR. Domain \"${domain}\" is listed more than once in \"domains\" of config.yaml."
+    exit 1
+  fi
+  seenDomains="${seenDomains}${domain} "
+  resolver="le"
+  [[ ${challenge} != "${MAIN_CHALLENGE}" ]] && resolver="le-${challenge}"
+  jq -n -c --arg name "${domain}" --arg resolver "${resolver}" --arg challenge "${challenge}" --argjson wildcard ${wildcard} \
+    --arg netbirdProxy "${netbirdProxy}" \
+    '{name: $name, resolver: $resolver, challenge: $challenge, wildcard: $wildcard, netbirdProxy: $netbirdProxy}' >> domains.tmp
+done
+jq -n -c --arg name "${TRAEFIK_DOMAIN}" --arg challenge "${MAIN_CHALLENGE}" --argjson wildcard ${MAIN_WILDCARD} \
+  '{name: $name, resolver: "le", challenge: $challenge, wildcard: $wildcard, netbirdProxy: ""}' >> domains.tmp
+jq -s . domains.tmp > domains.json
+rm -f domains.tmp
+
+# Certificate resolvers of the other challenges: same settings as "le" (storage, email...), another challenge
+leHttpChallenge=$(yq -o=json -I=0 '.certificatesResolvers.le.acme.httpChallenge // {"entryPoint": "insecure"}' services/traefik/custom/traefik.yaml)
+for challenge in $(jq -r '.[] | select(.resolver != "le") | .challenge' domains.json | sort -u); do
+  echo-debug "[$0] Certificate resolver le-${challenge} for the domains with challenge \"${challenge}\""
+  if [[ ${challenge} == "http" ]]; then
+    RESOLVER="le-${challenge}" HTTP_CHALLENGE=${leHttpChallenge} ACME_MAIL=${ACME_MAIL} yq -i '
+      (.certificatesResolvers.le.acme // {}) as $le
+      | .certificatesResolvers[strenv(RESOLVER)].acme = (($le | del(.dnsChallenge) | del(.httpChallenge))
+          * {"httpChallenge": (strenv(HTTP_CHALLENGE) | from_json), "email": ($le.email // strenv(ACME_MAIL))})' ${TRAEFIK_BUILD_DIR}/traefik.yaml
+  else
+    # DNS provider: its variables (services/traefik/custom/service.env) are read by Traefik like the ones of "le"
+    RESOLVER="le-${challenge}" PROVIDER=${challenge} ACME_MAIL=${ACME_MAIL} yq -i '
+      (.certificatesResolvers.le.acme // {}) as $le
+      | (($le.dnsChallenge // {}) * {"provider": strenv(PROVIDER)}) as $dns
+      | .certificatesResolvers[strenv(RESOLVER)].acme = (($le | del(.httpChallenge))
+          * {"dnsChallenge": $dns, "email": ($le.email // strenv(ACME_MAIL))})' ${TRAEFIK_BUILD_DIR}/traefik.yaml
+  fi
+done
+
+# Certificate resolver of a host ($1, without variable): the one of the longest domain it belongs to, "le" otherwise
+get_cert_resolver() {
+  jq -r --arg host "${1,,}" '[.[] | .name as $name | select($name == $host or ($host | endswith("." + $name)))] | max_by(.name | length) | .resolver // "le"' domains.json
+}
 
 # Determine what host Flood should connect to
 # => If deluge vpn is enabled => gluetun
@@ -422,8 +547,32 @@ EOF
     customInternalScheme=$(echo $rule | jq -r .internalScheme)
     [[ ${customInternalScheme} != "null" ]] && internalScheme=${customInternalScheme}
 
-    # Transform the bash syntax into Traefik/go one => anything.${TRAEFIK_DOMAIN} to anything.{{ env "TRAEFIK_DOMAIN" }}
+    # Another domain for this rule: it replaces ${TRAEFIK_DOMAIN} in the host (a host written in full is kept as it is)
+    domain=$(echo $rule | jq -r .domain)
+    if [[ ${domain} != "null" ]]; then
+      if ! domain=$(expand_env_vars "${domain}"); then
+        echo "[$0] ERROR. Rule \"${host}\" of service \"${name}\": \"domain\" uses a variable which is not defined in .env."
+        exit 1
+      fi
+      domain=${domain,,}
+      if [[ $(jq --arg domain "${domain}" 'any(.[]; .name == $domain)' domains.json) != "true" ]]; then
+        echo "[$0] ERROR. Rule \"${host}\" of service \"${name}\" uses the domain \"${domain}\", which is not your main domain (TRAEFIK_DOMAIN) nor one of \"domains\" in config.yaml."
+        exit 1
+      fi
+      if [[ ${domain} != "${TRAEFIK_DOMAIN}" ]]; then
+        host=${host//'${TRAEFIK_DOMAIN}'/${domain}}
+      fi
+      echo-debug "[$0]      Domain => ${domain}"
+    fi
+
+    # Variables of .env are replaced by their values, except TRAEFIK_DOMAIN which is read by Traefik from its own
+    # environment. Transform the bash syntax into Traefik/go one => anything.${TRAEFIK_DOMAIN} to anything.{{ env "TRAEFIK_DOMAIN" }}
+    host=$(expand_env_vars "${host}" TRAEFIK_DOMAIN) || true
     hostTraefik=$(echo ${host} | sed --regexp-extended 's/^(.*)(\$\{(.*)\})/\1\{\{ env "\3" \}\}/')
+    # Host as Traefik sees it, to know its domain
+    hostFull=$(expand_env_vars "${host}") || true
+    hostFull=${hostFull,,}
+    certResolver=$(get_cert_resolver "${hostFull}")
 
     ruleId="${name}-${i}"
     if [[ ${mtls} != "null" && ${mtls} != "true" && ${mtls} != "false" && ${mtls} != "optional" ]]; then
@@ -441,7 +590,9 @@ EOF
       HTTP_ONLY_RULES=1
     else
       echo 'http.routers.'"${ruleId}"'.entryPoints.0: secure' >> rules.props
-      echo 'http.routers.'"${ruleId}"'.tls.certResolver: le' >> rules.props
+      echo "http.routers.${ruleId}.tls.certResolver: ${certResolver}" >> rules.props
+      # Hosts served by Traefik: kept away from the netbird proxies of their domain (see "netbirdProxy" below)
+      echo "${hostFull}" >> traefik-hosts.tmp
       # Require a client certificate (mTLS): see "mtls" TLS option generated below
       if [[ ${mtls} == "true" ]]; then
         echo "http.routers.${ruleId}.tls.options: mtls@file" >> rules.props
@@ -490,7 +641,7 @@ EOF
       fi
       echo 'http.routers.'"${ruleId}"'-internal.rule: Host(`'${hostTraefik}'`) && ('"${INTERNAL_RANGES_RULE}"')' >> rules.props
       echo "http.routers.${ruleId}-internal.entryPoints.0: secure" >> rules.props
-      echo "http.routers.${ruleId}-internal.tls.certResolver: le" >> rules.props
+      echo "http.routers.${ruleId}-internal.tls.certResolver: ${certResolver}" >> rules.props
       echo "http.routers.${ruleId}-internal.tls.options: mtls-optional@file" >> rules.props
       if [[ ${httpAuth} == "true" ]]; then
         echo "http.routers.${ruleId}-internal.middlewares.0: common-auth@file" >> rules.props
@@ -534,6 +685,47 @@ rm -f rules.props
 sed -i --regexp-extended "s/^(.*: )(Host.*$)/\1'\2'/g" ${TRAEFIK_BUILD_DIR}/dynamic/dynamic-rules.yaml
 # Add double quotes around the backend traefik service
 sed -i --regexp-extended "s/^(.*url: )(.*$)/\1\"\2\"/g" ${TRAEFIK_BUILD_DIR}/dynamic/dynamic-rules.yaml
+
+# Rules of your domains (see "domains" in config.yaml):
+# - "wildcard": a router which only exists to ask Traefik for the certificate *.<domain>, with the resolver of the
+#   domain (its host is covered by the certificate, so it does not take the domain itself)
+# - "netbirdProxy": the hosts of the domain which have no Traefik rule are sent to this proxy without being decrypted,
+#   like the ones of your main domain are sent to netbird-proxy (see services/netbird/rules.yaml). TCP routers come
+#   before http ones, so the hosts of the Traefik rules of the domain are excluded.
+touch traefik-hosts.tmp
+jq -n --slurpfile domains domains.json --rawfile hosts traefik-hosts.tmp '
+  def id: gsub("[^a-z0-9]"; "-");
+  ($hosts | split("\n") | map(select(. != "" and (contains("$") | not))) | unique) as $hosts
+  | [$domains[0][] | select(.wildcard)] as $wildcards
+  | [$domains[0][] | select(.netbirdProxy != "")] as $proxies
+  | {}
+  | if ($wildcards | length) > 0 then .http.routers = ($wildcards | map({
+        key: ("wildcard-certificate-" + (.name | id)),
+        value: {
+          rule: ("Host(`seedbox-wildcard-certificate." + .name + "`)"),
+          entryPoints: ["secure"],
+          tls: {certResolver: .resolver, domains: [{main: ("*." + .name)}]},
+          service: "noop@internal"
+        }}) | from_entries) else . end
+  | if ($proxies | length) > 0 then
+      .tcp.routers = ($proxies | map(.name as $name | {
+        key: ("netbird-proxy-" + (.name | id)),
+        value: {
+          entryPoints: ["secure"],
+          rule: ("HostSNIRegexp(`^.+\\." + ($name | gsub("\\."; "\\.")) + "$`)"
+            + ([$hosts[] | select(endswith("." + $name)) | " && !HostSNI(`" + . + "`)"] | join(""))),
+          tls: {passthrough: true},
+          service: ("netbird-proxy-" + (.name | id))
+        }}) | from_entries)
+      | .tcp.services = ($proxies | map({
+        key: ("netbird-proxy-" + (.name | id)),
+        value: {loadBalancer: {serversTransport: "pp-v2", servers: [{address: (.netbirdProxy + ":8443")}]}}
+        }) | from_entries)
+    else . end' > domains.tmp
+if [[ $(jq 'length' domains.tmp) -gt 0 ]]; then
+  { echo "# Generated from \"domains\" of config.yaml"; yq -P '.' domains.tmp; } > ${TRAEFIK_BUILD_DIR}/dynamic/domains.yaml
+fi
+rm -f domains.tmp traefik-hosts.tmp
 
 # Client certificates (mTLS): the "mtls" TLS option requires a certificate signed by one of your Certificate
 # Authorities. They are the files of services/traefik/custom/mtls/, and the one of VaulTLS if it is enabled.

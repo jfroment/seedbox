@@ -9,6 +9,7 @@
 * [Peers: how the proxy reaches your services](#peers-how-the-proxy-reaches-your-services)
 * [Publish a service through Netbird](#publish-a-service-through-netbird)
   * [Make all your public services go through Netbird](#make-all-your-public-services-go-through-netbird)
+* [Another domain: an additional proxy](#another-domain-an-additional-proxy)
 * [CrowdSec](#crowdsec)
 * [Certificates: traefik-certs-dumper](#certificates-traefik-certs-dumper)
 * [Files](#files)
@@ -68,11 +69,19 @@ The important consequence: **a host is handled either by Traefik or by Netbird, 
 
 * **A wildcard DNS record**: ``netbird.yourdomain.com`` and ``*.yourdomain.com`` must point to your server. If your DNS is Cloudflare, the hosts published by Netbird must be "DNS only": see below.
 * **Ports**: 443/TCP (already needed by Traefik) and 3478/UDP (STUN) reachable from the Internet.
-* **A wildcard certificate in Traefik**, so a [DNS challenge](../traefik.md#use-custom-acme-provider) (``TRAEFIK_CUSTOM_ACME_RESOLVER``): the proxy uses this certificate for every host it publishes.
+* **A wildcard certificate in Traefik**, so a [DNS challenge](../traefik.md#use-custom-acme-provider) (``TRAEFIK_CUSTOM_ACME_RESOLVER``): the proxy uses this certificate for every host it publishes. See below.
 * **A static IP for Traefik**: the proxy and the Netbird server only trust the IP of Traefik to know the real IP of visitors. Follow [Static IP for a service](../configuration.md#static-ip-for-a-service) entirely (``ip_range`` included), or the IP of Traefik may be taken by another container.
 * **Your server must reach its own public IP** (hairpin NAT), or have a local DNS which resolves ``netbird.yourdomain.com`` to it. Otherwise published services answer ``504 Gateway Timeout``.
 
-The static IP and the wildcard certificate are set in ``services/traefik/custom/compose.override.yaml``:
+The wildcard certificate is asked in ``config.yaml`` (see [Wildcard certificate](../traefik.md#wildcard-certificate)):
+
+```yaml
+domains:
+  ${TRAEFIK_DOMAIN}:
+    wildcard: true
+```
+
+The static IP is set in ``services/traefik/custom/compose.override.yaml``:
 
 ```yaml
 services:
@@ -80,13 +89,9 @@ services:
     networks:
       default:
         ipv4_address: 172.18.0.17
-    # "command" is replaced as a whole by an override file, so the default one is repeated here
-    command:
-      - --certificatesresolvers.le.acme.email=${ACME_MAIL}
-      # Ask for one certificate for the domain and all its subdomains
-      - --entrypoints.secure.http.tls.domains[0].main=${TRAEFIK_DOMAIN}
-      - --entrypoints.secure.http.tls.domains[0].sans=*.${TRAEFIK_DOMAIN}
 ```
+
+> Previous versions of this page asked for the wildcard certificate with ``--entrypoints.secure.http.tls.domains`` arguments in the ``command`` of Traefik. Traefik ignores its command line as soon as it has a configuration file, so they had no effect: remove them, and use ``wildcard`` instead.
 
 ## Installation
 
@@ -252,6 +257,95 @@ services:
           - "100.64.0.0/10"
 ```
 
+## Another domain: an additional proxy
+
+A Netbird proxy serves the subdomains of one domain only (``NB_PROXY_DOMAIN``), and a domain belongs to one proxy only. To publish services on [another of your domains](../configuration.md#several-domains) (``app.otherdomain.com``), add a second proxy for it. The Netbird server, the dashboard and your peers do not change: they stay on ``netbird.yourdomain.com``.
+
+```mermaid
+flowchart TD
+    I[Internet] -->|443| T[Traefik]
+    T -->|"host with a Traefik rule"| S1[Service]
+    T -->|"other host of yourdomain.com"| P[netbird-proxy]
+    T -->|"other host of otherdomain.com"| P2[netbird-proxy-otherdomain]
+    P ==>|Wireguard tunnel| A[Netbird peers]
+    P2 ==>|Wireguard tunnel| A
+```
+
+### 1. Declare the domain
+
+In ``config.yaml``, the domain needs a wildcard certificate and the name of the container of its proxy:
+
+```yaml
+domains:
+  ${TRAEFIK_DOMAIN}:
+    wildcard: true
+  otherdomain.com:
+    wildcard: true
+    # Only if its DNS provider is not the one of your main domain
+    # acmeResolver: ovh
+    netbirdProxy: netbird-proxy-otherdomain
+```
+
+With ``netbirdProxy``, the script generates a TCP router (``netbird-proxy-otherdomain-com`` in ``services/traefik/generated-config/dynamic/domains.yaml``) which sends the hosts of ``otherdomain.com`` to this container, without decrypting them, like ``proxy-passthrough`` does for your main domain. Traefik applies TCP routers before http ones, so the hosts of your Traefik rules on ``otherdomain.com`` (from ``config.yaml``) are excluded from it automatically. Hosts of your own Traefik files (``services/traefik/custom/rules/``, Docker labels) are not: for those ones, use a host which is not on this domain.
+
+Also create the DNS record ``*.otherdomain.com`` to your server ("DNS only" on Cloudflare, see [above](#1-choose-a-host-which-has-no-traefik-rule)).
+
+### 2. Create its keys
+
+Each proxy has its own token and its own CrowdSec key, so you can revoke one without the other:
+
+```sh
+docker exec -it netbird-server /go/bin/netbird-server --config /etc/netbird/config.yaml admin token create --name "seedbox-proxy-otherdomain"
+docker exec netbird-crowdsec cscli bouncers add netbird-proxy-otherdomain -o raw
+```
+
+Write them in a new ``services/netbird/custom/proxy-otherdomain.env``, a copy of your ``proxy.env`` with these two values changed (``NB_PROXY_TOKEN`` and ``NB_PROXY_CROWDSEC_API_KEY``).
+
+### 3. Add the container
+
+In ``services/netbird/custom/compose.override.yaml`` (create it if needed), add the proxy. It is the same as ``netbird-proxy`` (see [compose.yaml](../../services/netbird/compose.yaml)), with its own domain, certificate and keys:
+
+```yaml
+services:
+  netbird-proxy-otherdomain:
+    image: netbirdio/reverse-proxy:latest
+    # Must be the "netbirdProxy" of the domain in config.yaml
+    container_name: netbird-proxy-otherdomain
+    restart: unless-stopped
+    depends_on:
+      - traefik-certs-dumper
+      - netbird-server
+      - netbird-crowdsec
+    env_file:
+      - ./services/netbird/custom/proxy-otherdomain.env
+    environment:
+      - NB_PROXY_DOMAIN=otherdomain.com
+      # Directory of the certificate *.otherdomain.com, extracted by traefik-certs-dumper
+      - NB_PROXY_CERTIFICATE_DIRECTORY=/certs/*.otherdomain.com
+      - NB_PROXY_CERTIFICATE_FILE=tls.crt
+      - NB_PROXY_CERTIFICATE_KEY_FILE=tls.key
+      - NB_PROXY_MANAGEMENT_ADDRESS=http://netbird-server:80
+      - NB_PROXY_ACME_CERTIFICATES=false
+      - NB_PROXY_ALLOW_INSECURE=true
+    group_add:
+      - "${PGID}"
+    volumes:
+      - ${HOST_CONFIG_PATH}/traefik-certificates:/certs:ro
+```
+
+### 4. Apply and check
+
+```sh
+./run-seedbox.sh
+# The certificate of the domain, extracted by traefik-certs-dumper
+docker exec traefik-certs-dumper ls /dump
+docker logs netbird-proxy-otherdomain
+```
+
+The logs must contain the same lines as for the [first proxy](#5-apply-and-check), with ``subject="*.otherdomain.com"``. In the dashboard, ``otherdomain.com`` is now proposed as domain when you create a service in *Reverse Proxy* > *Services*: the rest is the same as for your main domain (see [Publish a service through Netbird](#publish-a-service-through-netbird)).
+
+For a third domain, do the same again: one entry in ``domains``, one token, one CrowdSec key, one container.
+
 ## CrowdSec
 
 [CrowdSec](https://www.crowdsec.net/) keeps a list of IPs to block ("decisions"). The Netbird proxy asks it for this list and refuses the matching visitors, before any authentication.
@@ -299,7 +393,7 @@ flowchart LR
 ```
 
 1. Traefik gets and renews the wildcard certificate, and stores it in ``acme.json`` like all its certificates.
-2. ``traefik-certs-dumper`` watches this file. On each change, it extracts the certificates to the ``traefik-certificates`` volume (``$HOST_CONFIG_PATH/traefik-certificates``), one directory per domain: ``*.yourdomain.com/yourdomain.com.crt`` and ``.key``.
+2. ``traefik-certs-dumper`` watches this file. On each change, it extracts the certificates to the ``traefik-certificates`` volume (``$HOST_CONFIG_PATH/traefik-certificates``), one directory per certificate, named after its domain, with the same file names in each: ``*.yourdomain.com/tls.crt`` and ``*.yourdomain.com/tls.key``.
 3. It then runs a hook which gives these files to the user of the proxy (``1000``) and gives read access to the ``PGID`` group, of which the proxy is a member. The group matters: some containers set the owner of your whole config directory to ``PUID:PGID`` each time they start (Jackett for example, which uses this directory as its own). Without it, the proxy could not read the private key anymore after such a start.
 4. ``netbird-proxy`` reads the certificate in this volume (``NB_PROXY_CERTIFICATE_DIRECTORY``, ``NB_PROXY_CERTIFICATE_FILE`` and ``NB_PROXY_CERTIFICATE_KEY_FILE``, set in the docker-compose file) and reloads it when it changes. Its own Let's Encrypt support is disabled (``NB_PROXY_ACME_CERTIFICATES=false``).
 
@@ -315,6 +409,8 @@ So renewals need no action: Traefik renews, the dumper extracts, the proxy reloa
 | ``services/netbird/custom/server.env`` | Environment variables of the Netbird server (``NB_MCP_ENABLED``...) | Yes, created from ``server.sample.env`` |
 | ``services/netbird/custom/proxy.env`` | Token, trusted proxies and CrowdSec key of the proxy | Yes, created from ``proxy.sample.env`` |
 | ``services/netbird/custom/docker-agent.env`` | Setup key of the optional Docker agent | Yes, created from ``docker-agent.sample.env`` |
+| ``services/netbird/custom/proxy-<domain>.env`` | Token and CrowdSec key of an [additional proxy](#another-domain-an-additional-proxy) | Yes, your copy of ``proxy.env`` |
+| ``services/netbird/custom/compose.override.yaml`` | Your changes, and your [additional proxies](#another-domain-an-additional-proxy) | Yes |
 
 Data is stored in ``$HOST_CONFIG_PATH``: ``netbird``, ``netbird-docker-agent``, ``traefik-certificates``, ``crowdsec-config`` and ``crowdsec-data``.
 
@@ -324,7 +420,9 @@ Data is stored in ``$HOST_CONFIG_PATH``: ``netbird``, ``netbird-docker-agent``, 
 |---------|--------------------|
 | Traefik does not start: ``Address already in use`` | Another container took the static IP of Traefik. Reserve it with ``ip_range``: see [Static IP for a service](../configuration.md#static-ip-for-a-service) |
 | ``reload certificate: ... permission denied`` in the logs of ``netbird-proxy`` | The proxy cannot read the private key written by ``traefik-certs-dumper``. Check the files: ``docker exec traefik-certs-dumper ls -lan /dump/*/``. The key must be readable by its group (``-rw-r-----``), and this group must be your ``PGID``. If not, restart the dumper to run its hook again: ``docker restart traefik-certs-dumper``. The proxy retries every 30 seconds, no need to restart it |
-| No ``loaded certificate`` line in the logs of ``netbird-proxy`` | Traefik has no wildcard certificate: check the ``tls.domains`` arguments of Traefik and its DNS challenge |
+| No ``loaded certificate`` line in the logs of ``netbird-proxy`` | Traefik has no wildcard certificate: check ``wildcard: true`` for the domain in ``domains`` of ``config.yaml`` (see [Wildcard certificate](../traefik.md#wildcard-certificate)) and the DNS challenge in the logs of Traefik |
+| ``initial certificate load: open /certs/*.otherdomain.com/...: no such file or directory`` in the logs of an additional proxy | On the first start, the proxy starts before Traefik got the certificate of the domain, and it restarts until the file exists (a few seconds to a few minutes): nothing to do. If it lasts, check the logs of Traefik (DNS challenge of the domain) and the name of the directory in ``docker exec traefik-certs-dumper ls /dump``: it must be ``NB_PROXY_CERTIFICATE_DIRECTORY`` of the proxy |
+| A host of another domain answers the 404 page of Traefik, or the wrong proxy | The domain has no ``netbirdProxy`` in ``config.yaml``, or its value is not the ``container_name`` of its proxy |
 | A published service answers ``504 Gateway Timeout``, the proxy logs ``failed connecting to Signal Service`` | Your server cannot reach its own public IP: enable hairpin NAT on your router, or use a local DNS |
 | A published service answers a Cloudflare error page (``520`` or another ``52x``) | Its DNS record uses the proxy of Cloudflare (orange cloud): set it to "DNS only" (grey cloud). See [Choose a host which has no Traefik rule](#1-choose-a-host-which-has-no-traefik-rule) |
 | A published service answers the 404 page of Traefik | Its host still has a Traefik rule: see [Choose a host which has no Traefik rule](#1-choose-a-host-which-has-no-traefik-rule) |

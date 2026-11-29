@@ -10,7 +10,7 @@ Run it after adding a parameter or a service:
     tools/generate_schema.py --check    # only check that config.schema.json is up to date (exit code 1 if not)
 
 Parameters come from two sources:
-  - the ones described below (TOP_LEVEL, SERVICE and RULE): type and description
+  - the ones described below (TOP_LEVEL, SERVICE, RULE and DOMAIN): type and description
   - the ones found in config.sample.yaml and in the service.yaml file of each service (default rules). A parameter
     found there but not described below is added anyway, with a type guessed from its value: the script tells you
     so, and you should then describe it below.
@@ -51,8 +51,9 @@ RULE = {
         "type": "boolean",
     },
     "mtls": {
-        "description": "Only reachable with a client certificate, see doc/apps/vaultls.md (default: false).",
-        "type": "boolean",
+        "description": "true: only reachable with a client certificate. optional: certificate required, except from "
+        "your private networks (internal-only middleware). See doc/apps/vaultls.md (default: false).",
+        "enum": [True, False, "optional"],
     },
     "httpOnly": {
         "description": "Plain http only, without certificate nor redirection to https (default: false).",
@@ -60,6 +61,30 @@ RULE = {
     },
     "service": {
         "description": "Traefik service to use instead of creating one for the container, example: api@internal",
+        "type": "string",
+    },
+    "domain": {
+        "description": "Domain of the rule: replaces ${TRAEFIK_DOMAIN} in its host (a host written in full is kept). "
+        "Your main domain (TRAEFIK_DOMAIN) or one of \"domains\", example: otherdomain.com",
+        "type": "string",
+    },
+}
+
+# Parameters of an additional domain ("domains")
+DOMAIN = {
+    "acmeResolver": {
+        "description": "How its certificates are asked: \"http\" (http challenge) or the code of its DNS provider, "
+        "example: ovh (default: the challenge of your main domain, see TRAEFIK_CUSTOM_ACME_RESOLVER in .env).",
+        "type": "string",
+    },
+    "wildcard": {
+        "description": "Ask for a certificate for all its subdomains (*.domain), needed by a Netbird proxy. "
+        "Requires a DNS challenge (default: false).",
+        "type": "boolean",
+    },
+    "netbirdProxy": {
+        "description": "Container of the Netbird proxy which receives the hosts of the domain that have no Traefik "
+        "rule, see doc/apps/netbird.md (default: none).",
         "type": "string",
     },
 }
@@ -95,6 +120,12 @@ TOP_LEVEL = {
     "defaults": {
         "description": "Parameters applied to the Traefik rules of all services (still overridable for each service).",
         "$ref": "#/$defs/rule",
+    },
+    "domains": {
+        "description": "Additional domains (the main one is TRAEFIK_DOMAIN in .env), to use with \"domain\" in rules. "
+        "The name of a domain can be a variable of .env, example: ${OTHER_DOMAIN}",
+        "type": "object",
+        "additionalProperties": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/domain"}]},
     },
     "services": {
         "description": "Services to run. The name of a service is the name of its directory in services/.",
@@ -172,6 +203,7 @@ def build():
         "$defs": {
             "service": {"type": "object", "additionalProperties": False, "properties": service},
             "rule": {"type": "object", "additionalProperties": False, "properties": rule},
+            "domain": {"type": "object", "additionalProperties": False, "properties": DOMAIN},
         },
     }
     return json.dumps(schema, indent=2) + "\n", undescribed

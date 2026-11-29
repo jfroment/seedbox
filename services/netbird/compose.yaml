@@ -82,7 +82,7 @@ services:
       - |
         printf '#!/bin/sh\nchown -R 1000:%s /dump\nchmod -R g+rX /dump\n' "${PGID}" > /usr/local/bin/post-hook
         chmod +x /usr/local/bin/post-hook
-        exec traefik-certs-dumper file --watch --version v3 --clean=false --source /traefik/acme.json --dest /dump --domain-subdir --crt-name ${TRAEFIK_DOMAIN} --key-name ${TRAEFIK_DOMAIN} --post-hook /usr/local/bin/post-hook
+        exec traefik-certs-dumper file --watch --version v3 --clean=false --source /traefik/acme.json --dest /dump --domain-subdir --crt-name tls --key-name tls --post-hook /usr/local/bin/post-hook
 
   netbird-crowdsec:
     image: crowdsecurity/crowdsec
@@ -119,8 +119,8 @@ services:
     environment:
       - NB_PROXY_DOMAIN=${TRAEFIK_DOMAIN}
       - NB_PROXY_CERTIFICATE_DIRECTORY=/certs/*.${TRAEFIK_DOMAIN}
-      - NB_PROXY_CERTIFICATE_FILE=${TRAEFIK_DOMAIN}.crt
-      - NB_PROXY_CERTIFICATE_KEY_FILE=${TRAEFIK_DOMAIN}.key
+      - NB_PROXY_CERTIFICATE_FILE=tls.crt
+      - NB_PROXY_CERTIFICATE_KEY_FILE=tls.key
       - NB_PROXY_MANAGEMENT_ADDRESS=http://netbird-server:80
       - NB_PROXY_ACME_CERTIFICATES=false
       - NB_PROXY_ALLOW_INSECURE=true
